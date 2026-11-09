@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# local capture data
+*.db
+*.db-wal
+*.db-shm
+data/
+
+.env
+.DS_Store
