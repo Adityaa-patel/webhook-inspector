@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>webhook-inspector</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot"></span>
+      webhook-inspector
+      <small id="version">v0.1</small>
+    </div>
+    <div style="flex:1"></div>
+    <div class="conn" id="conn"><i></i><span>connecting</span></div>
+    <button id="seed-btn" class="primary">Simulate traffic</button>
+    <button id="clear-btn" class="ghost">Clear</button>
+  </header>
+
+  <main>
+    <aside class="pane left">
+      <div class="pane-head"><h2>Buckets</h2></div>
+      <div class="pane-body" id="bucket-list" style="flex:0 0 auto"></div>
+
+      <div class="pane-head">
+        <h2>Mock rules</h2>
+        <button class="ghost" id="new-rule-btn" style="padding:3px 8px">+ add</button>
+      </div>
+      <div class="pane-body" id="rule-list"></div>
+    </aside>
+
+    <section class="pane middle">
+      <div class="toolbar">
+        <input id="search" type="search" placeholder="Search path, body or headers…  ( / )" />
+        <select id="method-filter" title="Method">
+          <option value="">Any method</option>
+          <option>GET</option><option>POST</option><option>PUT</option>
+          <option>PATCH</option><option>DELETE</option><option>OPTIONS</option>
+        </select>
+        <select id="status-filter" title="Status">
+          <option value="">Any status</option>
+          <option value="2xx">2xx</option><option value="3xx">3xx</option>
+          <option value="4xx">4xx</option><option value="5xx">5xx</option>
+        </select>
+      </div>
+      <div class="stream" id="stream"></div>
+      <div class="spark-wrap">
+        <span>latency</span>
+        <canvas class="spark" id="spark" width="600" height="26"></canvas>
+        <span id="stream-count">0 req</span>
+      </div>
+    </section>
+
+    <section class="pane detail">
+      <div class="tabs" id="tabs">
+        <button class="tab active" data-tab="body">Body</button>
+        <button class="tab" data-tab="headers">Headers</button>
+        <button class="tab" data-tab="query">Query</button>
+        <button class="tab" data-tab="curl">cURL</button>
+        <button class="tab" data-tab="replay">Replay</button>
+      </div>
+      <div class="detail-body" id="detail-body"></div>
+    </section>
+  </main>
+
+  <dialog id="rule-dialog">
+    <form id="rule-form" method="dialog">
+      <h3>New mock rule</h3>
+      <p class="hint">Rules are checked oldest first. The first enabled match wins.</p>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="r-bucket">Bucket</label>
+          <input id="r-bucket" name="bucket" value="default" required />
+        </div>
+        <div class="field">
+          <label for="r-method">Method</label>
+          <select id="r-method" name="method">
+            <option value="*">any</option>
+            <option>GET</option><option>POST</option><option>PUT</option>
+            <option>PATCH</option><option>DELETE</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="r-path">Path pattern (glob)</label>
+        <input id="r-path" name="path_pattern" value="/*" required />
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="r-status">Status</label>
+          <input id="r-status" name="status" type="number" value="200" min="100" max="599" />
+        </div>
+        <div class="field">
+          <label for="r-latency">Latency (ms)</label>
+          <input id="r-latency" name="latency_ms" type="number" value="0" min="0" />
+        </div>
+        <div class="field">
+          <label for="r-fail">Failure %</label>
+          <input id="r-fail" name="failure_rate" type="number" value="0" min="0" max="100" />
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="r-headers">Response headers (JSON)</label>
+        <textarea id="r-headers" name="headers" spellcheck="false">{"content-type": "application/json"}</textarea>
+      </div>
+
+      <div class="field">
+        <label for="r-body">Response body</label>
+        <textarea id="r-body" name="body" spellcheck="false">{"ok": true}</textarea>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" class="ghost" id="rule-cancel">Cancel</button>
+        <button type="submit" class="primary" id="rule-save">Create rule</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
