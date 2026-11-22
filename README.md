@@ -1,0 +1,124 @@
+# webhook-inspector
+
+A local tool for looking at HTTP requests. Point a webhook at it, watch the
+request show up in the browser, change the response with a mock rule, then replay
+the request with edits.
+
+I built this because testing webhooks usually means deploying something or
+running `nc -l` and squinting at raw text.
+
+## Running it
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate        # windows
+pip install -r requirements.txt
+python run.py
+```
+
+Then open http://127.0.0.1:8787.
+
+On Linux/macOS the activate line is `source .venv/bin/activate`.
+
+To use Docker instead:
+
+```bash
+docker compose up --build
+```
+
+The sqlite file lives at `./webhooks.db` (or `/data/webhooks.db` in Docker).
+
+## Catching a request
+
+Any method, any path under `/hook/<bucket>`:
+
+```bash
+curl -X POST http://127.0.0.1:8787/hook/stripe/payment \
+  -H "content-type: application/json" \
+  -d '{"type": "payment_intent.succeeded", "amount": 4999}'
+```
+
+Buckets are just a string you pick. `stripe`, `github`, `twilio`, whatever helps
+you separate sources. The response is `{"ok": true, ...}` unless a mock rule
+matches.
+
+Proxy mode forwards to a real server and records both sides in the `proxy`
+bucket:
+
+```bash
+curl "http://127.0.0.1:8787/proxy/anything?target=https://httpbin.org/post" \
+  -X POST -d 'hello'
+```
+
+## Mock rules
+
+The left panel creates rules. A rule matches on bucket + method + path glob and
+can set:
+
+- status code and response headers
+- response body
+- artificial latency in ms
+- a failure percentage (returns 500 some of the time)
+
+Example: return `201` for `POST` requests matching `/payment*` after a 400 ms
+delay, and fail 10% of the time. Patterns are matched against the path after the
+bucket, so `/payment*` covers `/hook/stripe/payment` and
+`/hook/stripe/payment/retry`. Rules are checked oldest first, so put specific
+ones before catch-all ones.
+
+## Replay
+
+Select a request, open the Replay tab, edit the URL, headers or body and send it.
+The result is recorded as a new event in the `replay` bucket, so you keep both
+the original and what you changed.
+
+## Simulate traffic
+
+The **Simulate traffic** button (or `POST /api/seed`) inserts realistic Stripe,
+GitHub and Twilio payloads with a few deliberate timeouts mixed in. Handy when
+the dashboard is empty and you want to see how it looks.
+
+## Layout
+
+```
+Browser dashboard (static/)
+        │  fetch + websocket
+        ▼
+FastAPI app (app.py)
+   ├── /hook/{bucket}/*   capture + mock response
+   ├── /proxy/*           forward to a real upstream
+   ├── /api/*             events, rules, replay, seed
+   └── /ws                live event stream
+        │
+        ▼
+SQLite in WAL mode (db.py)
+```
+
+| File | What's in it |
+| --- | --- |
+| `app.py` | routes, mock matching, websocket fan-out |
+| `db.py` | schema and queries, one connection per call |
+| `seed.py` | fake Stripe/GitHub/Twilio payloads |
+| `static/` | the dashboard, no build step |
+| `run.py` | uvicorn entrypoint |
+
+## API
+
+| Method | Path | |
+| --- | --- | --- |
+| `GET` | `/api/events` | list, filters: `bucket`, `method`, `status`, `q`, `limit` |
+| `GET` | `/api/events/{id}` | single event |
+| `DELETE` | `/api/events` | clear all, or one bucket |
+| `GET/POST` | `/api/rules` | list / create |
+| `PATCH/DELETE` | `/api/rules/{id}` | toggle / remove |
+| `POST` | `/api/replay` | send an edited request |
+| `POST` | `/api/seed` | generate demo traffic |
+
+## Known rough edges
+
+- Bodies are stored as text; binary payloads are base64 encoded and shown raw.
+- No auth, and it binds to localhost by default. Don't put it on a public
+  interface as-is.
+- The event list keeps the newest 400 in the browser; old rows are still in
+  sqlite.
+- Multipart bodies are captured as-is but not parsed into fields.
