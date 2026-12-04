@@ -9,6 +9,7 @@ Then point anything at http://localhost:8787/hook/<bucket>/<whatever>
 from __future__ import annotations
 
 import asyncio
+import base64
 import fnmatch
 import json
 import random
@@ -249,6 +250,60 @@ async def api_delete_event(event_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+@app.get("/api/export")
+async def api_export(bucket: str | None = None) -> Response:
+    events = db.list_events(bucket=bucket, limit=20000)
+    payload = "\n".join(json.dumps(event) for event in events)
+    filename = f"webhook-inspector-{bucket or 'all'}.ndjson"
+    return Response(
+        content=(payload + "\n") if payload else "",
+        media_type="application/x-ndjson",
+        headers={"content-disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/import")
+async def api_import(request: Request) -> dict[str, int]:
+    raw = (await request.body()).decode("utf-8", "replace")
+    created = 0
+    skipped = 0
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+            body = item.get("body") or ""
+            if isinstance(body, str) and body.startswith("base64:"):
+                data = base64.b64decode(body[7:])
+            elif isinstance(body, str):
+                data = body.encode()
+            else:
+                data = json.dumps(body).encode()
+            event = db.insert_event(
+                bucket=str(item.get("bucket") or "imported"),
+                method=str(item.get("method") or "POST"),
+                path=str(item.get("path") or "/imported"),
+                query=str(item.get("query") or ""),
+                headers=item.get("headers") or {},
+                body=data,
+                status=int(item.get("status") or 200),
+                duration_ms=float(item.get("duration_ms") or 0),
+                source="import",
+            )
+            await broadcast(event)
+            created += 1
+        except (ValueError, TypeError, KeyError, AttributeError):
+            skipped += 1
+    return {"created": created, "skipped": skipped}
+
+
+@app.delete("/api/buckets/{bucket}")
+async def api_delete_bucket(bucket: str) -> dict[str, bool]:
+    db.delete_bucket(bucket)
+    return {"ok": True}
+
+
 class RuleIn(BaseModel):
     bucket: str = "default"
     method: str = "*"
@@ -274,6 +329,7 @@ async def api_create_rule(rule: RuleIn) -> dict[str, Any]:
 
 
 class RulePatch(BaseModel):
+    bucket: str | None = None
     method: str | None = None
     path_pattern: str | None = None
     status: int | None = None

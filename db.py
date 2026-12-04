@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS rules (
 """
 
 RULES_EDITABLE = {
+    "bucket",
     "method",
     "path_pattern",
     "status",
@@ -179,7 +180,7 @@ def list_events(
         like = f"%{q}%"
         args.extend([like, like, like])
     sql += " ORDER BY created_at DESC LIMIT ?"
-    args.append(max(1, min(limit, 2000)))
+    args.append(max(1, min(limit, 20000)))
     with connect() as conn:
         return [_event_out(r) for r in conn.execute(sql, args)]
 
@@ -202,6 +203,12 @@ def clear_events(bucket: str | None = None) -> int:
         else:
             cur = conn.execute("DELETE FROM events")
         return cur.rowcount
+
+
+def delete_bucket(bucket: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM events WHERE bucket = ?", (bucket,))
+        conn.execute("DELETE FROM rules WHERE bucket = ?", (bucket,))
 
 
 def _rule_out(row: Mapping[str, Any]) -> dict[str, Any]:
