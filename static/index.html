@@ -15,6 +15,9 @@
     </div>
     <div style="flex:1"></div>
     <div class="conn" id="conn"><i></i><span>connecting</span></div>
+    <button id="export-btn" class="ghost" title="Download captured requests as ndjson">Export</button>
+    <button id="import-btn" class="ghost" title="Import an ndjson capture file">Import</button>
+    <input type="file" id="import-file" accept=".ndjson,.jsonl,.json,.txt" hidden />
     <button id="seed-btn" class="primary">Simulate traffic</button>
     <button id="clear-btn" class="ghost">Clear</button>
   </header>
@@ -67,7 +70,7 @@
 
   <dialog id="rule-dialog">
     <form id="rule-form" method="dialog">
-      <h3>New mock rule</h3>
+      <h3 id="rule-dialog-title">New mock rule</h3>
       <p class="hint">Rules are checked oldest first. The first enabled match wins.</p>
 
       <div class="field-row">

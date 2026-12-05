@@ -18,6 +18,7 @@ const state = {
   drafts: {},            // event id -> replay draft
   seen: new Set(),       // ids already rendered (for the slide-in animation)
   lastDetailKey: null,
+  editingRule: null,
 };
 
 const MAX_EVENTS = 400;
@@ -85,16 +86,19 @@ async function api(path, options = {}) {
 
 function renderBuckets() {
   const total = state.buckets.reduce((sum, b) => sum + b.events, 0);
-  const rows = [
-    `<button class="bucket-row ${state.bucket === null ? "active" : ""}" data-bucket="">
-       <span>All requests</span><span class="count">${total}</span>
-     </button>`,
-    ...state.buckets.map((b) => `
-      <button class="bucket-row ${state.bucket === b.bucket ? "active" : ""}" data-bucket="${esc(b.bucket)}">
-        <span>${esc(b.bucket)}</span><span class="count">${b.events}</span>
-      </button>`),
-  ];
-  $("#bucket-list").innerHTML = rows.join("");
+  const row = (bucket, label, count, active) => `
+    <div class="bucket-row ${active ? "active" : ""}">
+      <button class="bucket-select" data-bucket="${esc(bucket)}">
+        <span>${esc(label)}</span>
+        <span class="count">${count}</span>
+      </button>
+      ${bucket ? `<button class="bucket-del" data-bucket-delete="${esc(bucket)}" title="Delete bucket">✕</button>` : ""}
+    </div>`;
+
+  $("#bucket-list").innerHTML = [
+    row("", "All requests", total, state.bucket === null),
+    ...state.buckets.map((b) => row(b.bucket, b.bucket, b.events, state.bucket === b.bucket)),
+  ].join("");
 }
 
 function renderRules() {
@@ -115,6 +119,7 @@ function renderRules() {
         <span class="method-badge">${esc(rule.method === "*" ? "ANY" : rule.method)}</span>
         <span class="rule-path" title="${esc(rule.path_pattern)}">${esc(rule.path_pattern)}</span>
         <div class="rule-actions">
+          <button class="ghost" data-rule-edit="${rule.id}" title="Edit">✎</button>
           <button class="ghost" data-rule-delete="${rule.id}" title="Delete">✕</button>
         </div>
       </div>
@@ -522,6 +527,78 @@ async function deleteRule(id) {
   }
 }
 
+async function deleteBucket(bucket) {
+  if (!confirm(`Delete the "${bucket}" bucket, its requests and its rules?`)) return;
+  try {
+    await api(`/api/buckets/${encodeURIComponent(bucket)}`, { method: "DELETE" });
+    if (state.bucket === bucket) state.bucket = null;
+    state.selected = null;
+    saveUiState();
+    await loadEvents();
+    await loadRules();
+    toast(`Deleted bucket "${bucket}"`);
+  } catch (err) {
+    toast(`Could not delete bucket: ${err.message}`, true);
+  }
+}
+
+function openRuleDialog(rule) {
+  state.editingRule = rule ? rule.id : null;
+  $("#rule-dialog-title").textContent = rule ? "Edit mock rule" : "New mock rule";
+  $("#rule-save").textContent = rule ? "Save changes" : "Create rule";
+  $("#r-bucket").value = rule ? rule.bucket : (state.bucket || "default");
+  $("#r-method").value = rule ? rule.method : "*";
+  $("#r-path").value = rule ? rule.path_pattern : "/*";
+  $("#r-status").value = rule ? rule.status : 200;
+  $("#r-latency").value = rule ? rule.latency_ms : 0;
+  $("#r-fail").value = rule ? rule.failure_rate : 0;
+  $("#r-headers").value = JSON.stringify(
+    rule ? rule.headers : { "content-type": "application/json" }, null, 2
+  );
+  $("#r-body").value = rule ? rule.body : '{"ok": true}';
+  $("#rule-dialog").showModal();
+}
+
+function exportEvents() {
+  const params = state.bucket ? `?bucket=${encodeURIComponent(state.bucket)}` : "";
+  window.location.href = `/api/export${params}`;
+}
+
+async function importFile(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    const result = await api("/api/import", { method: "POST", body: await file.text() });
+    await loadEvents();
+    toast(`Imported ${result.created} requests${result.skipped ? `, skipped ${result.skipped}` : ""}`);
+  } catch (err) {
+    toast(`Import failed: ${err.message}`, true);
+  } finally {
+    event.target.value = "";
+  }
+}
+
+const UI_KEY = "webhook-inspector-ui";
+
+function saveUiState() {
+  try {
+    localStorage.setItem(UI_KEY, JSON.stringify({
+      bucket: state.bucket,
+      method: state.method,
+      status: state.status,
+      q: state.q,
+    }));
+  } catch { /* storage unavailable */ }
+}
+
+function loadUiState() {
+  try {
+    return JSON.parse(localStorage.getItem(UI_KEY) || "null");
+  } catch {
+    return null;
+  }
+}
+
 async function saveRule(form) {
   const data = new FormData(form);
   let headers = {};
@@ -544,10 +621,20 @@ async function saveRule(form) {
   };
 
   try {
-    const rule = await api("/api/rules", { method: "POST", body: JSON.stringify(payload) });
-    state.rules.push(rule);
+    if (state.editingRule) {
+      const updated = await api(`/api/rules/${state.editingRule}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      const index = state.rules.findIndex((rule) => rule.id === state.editingRule);
+      if (index >= 0) state.rules[index] = updated;
+      toast("Rule updated");
+    } else {
+      const rule = await api("/api/rules", { method: "POST", body: JSON.stringify(payload) });
+      state.rules.push(rule);
+      toast("Mock rule created");
+    }
     renderRules();
-    toast("Mock rule created");
     return true;
   } catch (err) {
     toast(`Could not save rule: ${err.message}`, true);
@@ -615,16 +702,28 @@ let attempts = 1;
 
 function bindEvents() {
   $("#bucket-list").addEventListener("click", (e) => {
+    const del = e.target.closest("[data-bucket-delete]");
+    if (del) {
+      deleteBucket(del.dataset.bucketDelete);
+      return;
+    }
     const button = e.target.closest("[data-bucket]");
     if (!button) return;
     const next = button.dataset.bucket || null;
     if (next === state.bucket) return;
     state.bucket = next;
     state.selected = null;
+    saveUiState();
     loadEvents().catch((err) => toast(err.message, true));
   });
 
   $("#rule-list").addEventListener("click", (e) => {
+    const edit = e.target.closest("[data-rule-edit]");
+    if (edit) {
+      const rule = state.rules.find((r) => r.id === edit.dataset.ruleEdit);
+      if (rule) openRuleDialog(rule);
+      return;
+    }
     const toggle = e.target.closest("[data-rule-toggle]");
     if (toggle) return toggleRule(toggle.dataset.ruleToggle);
     const del = e.target.closest("[data-rule-delete]");
@@ -679,16 +778,19 @@ function bindEvents() {
 
   $("#search").addEventListener("input", debounce((e) => {
     state.q = e.target.value;
+    saveUiState();
     renderStream();
   }, 120));
 
   $("#method-filter").addEventListener("change", (e) => {
     state.method = e.target.value;
+    saveUiState();
     renderStream();
   });
 
   $("#status-filter").addEventListener("change", (e) => {
     state.status = e.target.value;
+    saveUiState();
     renderStream();
   });
 
@@ -696,17 +798,20 @@ function bindEvents() {
   $("#clear-btn").addEventListener("click", clearEvents);
 
   const dialog = $("#rule-dialog");
-  $("#new-rule-btn").addEventListener("click", () => {
-    const bucket = state.bucket || "default";
-    $("#r-bucket").value = bucket;
-    dialog.showModal();
-  });
+  $("#new-rule-btn").addEventListener("click", () => openRuleDialog(null));
   $("#rule-cancel").addEventListener("click", () => dialog.close());
   $("#rule-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const saved = await saveRule(e.target);
-    if (saved) dialog.close();
+    if (saved) {
+      state.editingRule = null;
+      dialog.close();
+    }
   });
+
+  $("#export-btn").addEventListener("click", exportEvents);
+  $("#import-btn").addEventListener("click", () => $("#import-file").click());
+  $("#import-file").addEventListener("change", importFile);
 
   window.addEventListener("resize", drawSpark);
   document.addEventListener("keydown", (e) => {
@@ -718,6 +823,20 @@ function bindEvents() {
     }
     if (e.key === "Escape" && document.activeElement === $("#search")) {
       $("#search").blur();
+    }
+    if (!typing && (e.key === "j" || e.key === "k")) {
+      const visible = visibleEvents();
+      if (!visible.length) return;
+      e.preventDefault();
+      const index = visible.findIndex((ev) => ev.id === state.selected);
+      const next = index === -1
+        ? 0
+        : e.key === "j"
+          ? Math.min(visible.length - 1, index + 1)
+          : Math.max(0, index - 1);
+      selectEvent(visible[next].id);
+      const row = $(`.event[data-id="${visible[next].id}"]`);
+      if (row) row.scrollIntoView({ block: "nearest" });
     }
   });
 
@@ -735,6 +854,18 @@ function debounce(fn, wait) {
 
 async function boot() {
   bindEvents();
+
+  const saved = loadUiState();
+  if (saved) {
+    state.bucket = saved.bucket ?? null;
+    state.method = saved.method || "";
+    state.status = saved.status || "";
+    state.q = saved.q || "";
+    $("#method-filter").value = state.method;
+    $("#status-filter").value = state.status;
+    $("#search").value = state.q;
+  }
+
   connectSocket();
   try {
     await Promise.all([loadEvents(), loadRules()]);

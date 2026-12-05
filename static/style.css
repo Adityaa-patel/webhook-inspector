@@ -128,31 +128,49 @@ header {
 .bucket-row {
   display: flex;
   align-items: center;
+  border-left: 2px solid transparent;
+}
+.bucket-row:hover { background: var(--panel-2); }
+.bucket-row:hover .bucket-del { opacity: 1; }
+.bucket-row.active {
+  background: rgba(91, 140, 255, .08);
+  border-left-color: var(--accent);
+}
+.bucket-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  width: 100%;
-  padding: 7px 12px;
+  padding: 7px 4px 7px 10px;
   background: none;
   border: none;
-  border-left: 2px solid transparent;
   border-radius: 0;
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 11.5px;
   text-align: left;
 }
-.bucket-row:hover { background: var(--panel-2); color: var(--text); border-color: transparent; }
-.bucket-row.active {
-  background: rgba(91, 140, 255, .08);
-  border-left-color: var(--accent);
-  color: #c3d3ff;
+.bucket-row.active .bucket-select { color: #c3d3ff; }
+.bucket-select:hover { background: none; color: var(--text); }
+.bucket-select span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bucket-del {
+  background: none;
+  border: none;
+  padding: 2px 8px;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity .12s ease;
 }
+.bucket-del:hover { background: none; color: var(--red); }
 .bucket-row .count {
   font-size: 10px;
   color: var(--muted);
   background: #171b21;
   border-radius: 99px;
   padding: 0 6px;
+  flex: 0 0 auto;
 }
 
 .method-badge {
