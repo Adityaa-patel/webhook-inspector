@@ -60,17 +60,34 @@ can set:
 - artificial latency in ms
 - a failure percentage (returns 500 some of the time)
 
+Existing rules can be edited with the pencil button, toggled off, or deleted.
+Rules are checked oldest first, so put specific ones before catch-all ones.
+
 Example: return `201` for `POST` requests matching `/payment*` after a 400 ms
 delay, and fail 10% of the time. Patterns are matched against the path after the
 bucket, so `/payment*` covers `/hook/stripe/payment` and
-`/hook/stripe/payment/retry`. Rules are checked oldest first, so put specific
-ones before catch-all ones.
+`/hook/stripe/payment/retry`.
+
+## Export and import
+
+`Export` downloads the current bucket (or everything) as newline-delimited JSON.
+`Import` reads the same format back, which is handy for keeping a capture from a
+staging run or moving requests between machines. Imported events are tagged with
+the `import` source.
 
 ## Replay
 
 Select a request, open the Replay tab, edit the URL, headers or body and send it.
 The result is recorded as a new event in the `replay` bucket, so you keep both
 the original and what you changed.
+
+## Keyboard
+
+| key | |
+| --- | --- |
+| `/` | focus search |
+| `j` / `k` | next / previous request |
+| Escape | leave the search box |
 
 ## Simulate traffic
 
@@ -109,8 +126,11 @@ SQLite in WAL mode (db.py)
 | `GET` | `/api/events` | list, filters: `bucket`, `method`, `status`, `q`, `limit` |
 | `GET` | `/api/events/{id}` | single event |
 | `DELETE` | `/api/events` | clear all, or one bucket |
+| `GET` | `/api/export` | ndjson download of captured events |
+| `POST` | `/api/import` | read an ndjson capture |
 | `GET/POST` | `/api/rules` | list / create |
-| `PATCH/DELETE` | `/api/rules/{id}` | toggle / remove |
+| `PATCH/DELETE` | `/api/rules/{id}` | edit / toggle / remove |
+| `DELETE` | `/api/buckets/{bucket}` | remove a bucket with its rules |
 | `POST` | `/api/replay` | send an edited request |
 | `POST` | `/api/seed` | generate demo traffic |
 
