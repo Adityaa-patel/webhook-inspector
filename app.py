@@ -413,4 +413,9 @@ async def health() -> dict[str, Any]:
     return {"ok": True, "time": datetime.now(timezone.utc).isoformat()}
 
 
+@app.get("/api/stats")
+async def api_stats(bucket: str | None = None) -> dict[str, Any]:
+    return db.stats(bucket)
+
+
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

@@ -305,3 +305,34 @@ def buckets() -> list[dict[str, Any]]:
             """
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def stats(bucket: str | None = None) -> dict[str, Any]:
+    since = time.time() - 60
+    where = "WHERE created_at >= ?"
+    args: list[Any] = [since]
+    if bucket:
+        where += " AND bucket = ?"
+        args.append(bucket)
+
+    with connect() as conn:
+        recent = conn.execute(
+            f"""
+            SELECT COUNT(*) AS requests,
+                   COALESCE(AVG(duration_ms), 0) AS average,
+                   COALESCE(SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END), 0) AS errors
+            FROM events {where}
+            """,
+            args,
+        ).fetchone()
+        total = conn.execute(
+            "SELECT COUNT(*) FROM events" + (" WHERE bucket = ?" if bucket else ""),
+            ([bucket] if bucket else []),
+        ).fetchone()[0]
+
+    return {
+        "requests": recent["requests"],
+        "average_ms": round(recent["average"], 1),
+        "errors": recent["errors"],
+        "total": total,
+    }
