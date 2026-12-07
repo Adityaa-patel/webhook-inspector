@@ -418,6 +418,23 @@ async function loadRules() {
   renderRules();
 }
 
+let statsTimer;
+async function loadStats() {
+  try {
+    const params = state.bucket ? `?bucket=${encodeURIComponent(state.bucket)}` : "";
+    const stats = await api(`/api/stats${params}`);
+    $("#stats").innerHTML = `
+      <span><b>${stats.requests}</b> req/min</span>
+      <span><b>${stats.average_ms}</b> ms avg</span>
+      <span class="${stats.errors ? "bad" : ""}"><b>${stats.errors}</b> err</span>`;
+  } catch { /* stats are decorative, don't spam toasts */ }
+}
+
+function scheduleStats() {
+  clearTimeout(statsTimer);
+  statsTimer = setTimeout(loadStats, 600);
+}
+
 function onIncoming(ev) {
   if (state.bucket && ev.bucket !== state.bucket) return;
 
@@ -437,6 +454,7 @@ function onIncoming(ev) {
   renderBuckets();
   renderStream();
   if (!state.selected) selectEvent(ev.id);
+  scheduleStats();
 }
 
 function selectEvent(id, rerender = true) {
@@ -715,6 +733,7 @@ function bindEvents() {
     state.selected = null;
     saveUiState();
     loadEvents().catch((err) => toast(err.message, true));
+    loadStats();
   });
 
   $("#rule-list").addEventListener("click", (e) => {
@@ -842,6 +861,7 @@ function bindEvents() {
 
   // keep "2m ago" labels fresh
   setInterval(() => { if (state.events.length) renderStream(); }, 30_000);
+  setInterval(loadStats, 10_000);
 }
 
 function debounce(fn, wait) {
@@ -869,6 +889,7 @@ async function boot() {
   connectSocket();
   try {
     await Promise.all([loadEvents(), loadRules()]);
+    await loadStats();
   } catch (err) {
     toast(`Could not load: ${err.message}`, true);
   }

@@ -209,6 +209,17 @@ header {
 .conn.online i { background: var(--green); box-shadow: 0 0 6px rgba(63, 185, 80, .6); }
 .conn.offline i { background: var(--red); }
 
+.mini-stats {
+  display: flex;
+  gap: 10px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mini-stats b { color: var(--text-dim); font-weight: 500; }
+.mini-stats .bad b { color: var(--red); }
+
 /* ------------------------------------------------------------------ grid */
 
 main {

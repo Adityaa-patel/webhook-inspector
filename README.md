@@ -81,6 +81,9 @@ Select a request, open the Replay tab, edit the URL, headers or body and send it
 The result is recorded as a new event in the `replay` bucket, so you keep both
 the original and what you changed.
 
+The header shows requests per minute, average latency and 5xx count for the last
+minute, scoped to the selected bucket.
+
 ## Keyboard
 
 | key | |
