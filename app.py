@@ -12,6 +12,7 @@ import asyncio
 import base64
 import fnmatch
 import json
+import os
 import random
 import time
 from contextlib import asynccontextmanager
@@ -35,6 +36,9 @@ STATIC_DIR = BASE_DIR / "static"
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init()
+    if os.environ.get("WI_SEED_ON_START") == "1" and not db.list_events(limit=1):
+        count = int(os.environ.get("WI_SEED_COUNT", "20"))
+        seed.generate(count=count)
     yield
 
 
