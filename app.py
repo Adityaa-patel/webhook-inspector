@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -36,6 +36,18 @@ STATIC_DIR = BASE_DIR / "static"
 MAX_SEED_EVENTS = 200
 MAX_IMPORT_BYTES = 5_000_000
 MAX_IMPORT_EVENTS = 2_000
+MAX_BODY_BYTES = 5_000_000
+SEND_TIMEOUT = 2.0
+
+
+async def read_body(request: Request) -> bytes:
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
+        raise HTTPException(413, "request body is too large")
+    raw = await request.body()
+    if len(raw) > MAX_BODY_BYTES:
+        raise HTTPException(413, "request body is too large")
+    return raw
 
 
 @asynccontextmanager
@@ -49,6 +61,21 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="webhook-inspector", version="0.1.0", lifespan=lifespan)
 
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):  # type: ignore[no-untyped-def]
+    response = await call_next(request)
+    response.headers.setdefault("x-content-type-options", "nosniff")
+    response.headers.setdefault("x-frame-options", "DENY")
+    response.headers.setdefault("referrer-policy", "no-referrer")
+    response.headers.setdefault(
+        "content-security-policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'",
+    )
+    return response
+
+
 # Connected dashboard sockets. Small enough that a plain set is fine.
 clients: set[WebSocket] = set()
 
@@ -59,9 +86,11 @@ async def broadcast(event: dict[str, Any]) -> None:
         return
     payload = json.dumps({"type": "event", "event": event})
     sockets = list(clients)
-    results = await asyncio.gather(
-        *(ws.send_text(payload) for ws in sockets), return_exceptions=True
-    )
+
+    async def send(ws: WebSocket) -> None:
+        await asyncio.wait_for(ws.send_text(payload), timeout=SEND_TIMEOUT)
+
+    results = await asyncio.gather(*(send(ws) for ws in sockets), return_exceptions=True)
     for ws, result in zip(sockets, results):
         if isinstance(result, Exception):
             clients.discard(ws)
@@ -107,8 +136,12 @@ def render_mock(rule: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
         body = {"error": "injected failure", "rule": rule["id"], "failure_rate": rule["failure_rate"]}
         return 500, {"content-type": "application/json"}, json.dumps(body).encode()
 
-    headers = {k.lower(): v for k, v in (rule["headers"] or {}).items()}
-    content_type = headers.get("content-type", "application/json")
+    headers = {
+        k.lower(): v
+        for k, v in (rule["headers"] or {}).items()
+        if k.lower() not in {"content-length", "transfer-encoding", "connection"}
+    }
+    headers.setdefault("content-type", "application/json")
     headers["x-mock-rule"] = rule["id"]
     return rule["status"], headers, (rule["body"] or "").encode()
 
@@ -120,7 +153,7 @@ def render_mock(rule: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
 
 async def capture(bucket: str, path: str, request: Request, source: str) -> Response:
     started = time.perf_counter()
-    raw = await request.body()
+    raw = await read_body(request)
     headers = {k.lower(): v for k, v in request.headers.items()}
     query = request.url.query or ""
 
@@ -173,7 +206,7 @@ async def proxy(path: str, request: Request) -> Response:
     forward_headers = {k: v for k, v in request.headers.items() if k.lower() not in hop_by_hop}
 
     started = time.perf_counter()
-    raw = await request.body()
+    raw = await read_body(request)
     try:
         async with httpx.AsyncClient(follow_redirects=False, timeout=20) as client:
             upstream = await client.request(
@@ -232,7 +265,7 @@ async def api_events(
     method: str | None = None,
     status: str | None = None,
     q: str | None = None,
-    limit: int = 200,
+    limit: int = Query(default=200, ge=1, le=2000),
 ) -> dict[str, Any]:
     return {
         "events": db.list_events(bucket=bucket, method=method, status=status, q=q, limit=limit),
@@ -327,11 +360,11 @@ class RuleIn(BaseModel):
     bucket: str = "default"
     method: str = "*"
     path_pattern: str = "*"
-    status: int = 200
+    status: int = Field(default=200, ge=100, le=599)
     headers: dict[str, str] = Field(default_factory=dict)
-    body: str = ""
-    latency_ms: int = 0
-    failure_rate: int = 0
+    body: str = Field(default="", max_length=1_000_000)
+    latency_ms: int = Field(default=0, ge=0, le=60_000)
+    failure_rate: int = Field(default=0, ge=0, le=100)
 
 
 @app.get("/api/rules")
@@ -351,11 +384,11 @@ class RulePatch(BaseModel):
     bucket: str | None = None
     method: str | None = None
     path_pattern: str | None = None
-    status: int | None = None
+    status: int | None = Field(default=None, ge=100, le=599)
     headers: dict[str, str] | None = None
-    body: str | None = None
-    latency_ms: int | None = None
-    failure_rate: int | None = None
+    body: str | None = Field(default=None, max_length=1_000_000)
+    latency_ms: int | None = Field(default=None, ge=0, le=60_000)
+    failure_rate: int | None = Field(default=None, ge=0, le=100)
     enabled: bool | None = None
 
 
@@ -375,10 +408,10 @@ async def api_delete_rule(rule_id: str) -> dict[str, bool]:
 
 class ReplayIn(BaseModel):
     method: str = "POST"
-    url: str
+    url: str = Field(min_length=1, max_length=2048)
     headers: dict[str, str] = Field(default_factory=dict)
     query: dict[str, str] = Field(default_factory=dict)
-    body: str = ""
+    body: str = Field(default="", max_length=5_000_000)
 
 
 @app.post("/api/replay")
@@ -419,7 +452,10 @@ async def api_replay(payload: ReplayIn) -> dict[str, Any]:
 
 
 @app.post("/api/seed")
-async def api_seed(count: int = 12, bucket: str = "demo") -> dict[str, Any]:
+async def api_seed(
+    count: int = Query(default=12, ge=1, le=MAX_SEED_EVENTS),
+    bucket: str = "demo",
+) -> dict[str, Any]:
     count = max(1, min(MAX_SEED_EVENTS, count))
     events = seed.generate(count=count, bucket=bucket)
     for event in events:
