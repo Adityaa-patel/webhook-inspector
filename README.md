@@ -129,21 +129,8 @@ python run.py --seed
 
 ## Layout
 
-```mermaid
-flowchart LR
-    client["webhook client"] -->|"any method"| hook["/hook/{bucket}/*"]
-    hook --> rule{"mock rule?"}
-    rule -->|yes| mock["mock response<br/>status · headers · body · latency"]
-    rule -->|no| ack["200 ack"]
-    hook --> store[("sqlite · WAL")]
-    mock --> store
-    proxy["/proxy/*"] --> upstream["upstream API"]
-    upstream --> store
-    store --> api["/api/events · rules · replay · export"]
-    store --> ws["/ws"]
-    api --> dash["dashboard (static/)"]
-    ws --> dash
-```
+The dashboard talks to FastAPI over fetch and one WebSocket. Captured requests
+and mock rules live in a single SQLite file in WAL mode.
 
 | File | What's in it |
 | --- | --- |
@@ -168,11 +155,28 @@ flowchart LR
 | `POST` | `/api/replay` | send an edited request |
 | `POST` | `/api/seed` | generate demo traffic |
 
+## Security
+
+It listens on `127.0.0.1` by default and the compose file publishes on localhost
+only. There is no login. If you need it on another machine, put it behind a
+reverse proxy that terminates TLS and requires auth; the proxy and replay
+endpoints will fetch whatever URL they are given.
+
+Bodies are capped at 5 MB, imports at 5 MB / 2,000 events, seeded bursts at 200
+events, and rule latency at 60 seconds. Those caps exist so a typo cannot pin a
+worker. Responses from rules have `content-length`, `transfer-encoding`, and
+`connection` stripped.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
 ## Known rough edges
 
 - Bodies are stored as text; binary payloads are base64 encoded and shown raw.
-- No auth, and it binds to localhost by default. Don't put it on a public
-  interface as-is.
 - The event list keeps the newest 400 in the browser; old rows are still in
   sqlite.
 - Multipart bodies are captured as-is but not parsed into fields.
