@@ -20,6 +20,15 @@ Then open http://127.0.0.1:8787.
 
 On Linux/macOS the activate line is `source .venv/bin/activate`.
 
+`run.py` takes a few flags:
+
+```
+--host / --port     defaults 127.0.0.1:8787
+--no-reload         disable uvicorn reload
+--seed              insert demo traffic if the database is empty
+--seed-count N      how many events --seed creates (default 20)
+```
+
 To use Docker instead:
 
 ```bash
@@ -98,20 +107,28 @@ The **Simulate traffic** button (or `POST /api/seed`) inserts realistic Stripe,
 GitHub and Twilio payloads with a few deliberate timeouts mixed in. Handy when
 the dashboard is empty and you want to see how it looks.
 
+For a populated first launch:
+
+```bash
+python run.py --seed
+```
+
 ## Layout
 
-```
-Browser dashboard (static/)
-        │  fetch + websocket
-        ▼
-FastAPI app (app.py)
-   ├── /hook/{bucket}/*   capture + mock response
-   ├── /proxy/*           forward to a real upstream
-   ├── /api/*             events, rules, replay, seed
-   └── /ws                live event stream
-        │
-        ▼
-SQLite in WAL mode (db.py)
+```mermaid
+flowchart LR
+    client["webhook client"] -->|"any method"| hook["/hook/{bucket}/*"]
+    hook --> rule{"mock rule?"}
+    rule -->|yes| mock["mock response<br/>status · headers · body · latency"]
+    rule -->|no| ack["200 ack"]
+    hook --> store[("sqlite · WAL")]
+    mock --> store
+    proxy["/proxy/*"] --> upstream["upstream API"]
+    upstream --> store
+    store --> api["/api/events · rules · replay · export"]
+    store --> ws["/ws"]
+    api --> dash["dashboard (static/)"]
+    ws --> dash
 ```
 
 | File | What's in it |
