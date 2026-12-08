@@ -25,7 +25,7 @@
 
   <main>
     <aside class="pane left">
-      <div class="pane-head"><h2>Buckets</h2></div>
+      <div class="pane-head"><h2>Buckets</h2><button class="ghost" id="copy-url-btn" style="padding:3px 8px" title="Copy the hook URL for the selected bucket">copy url</button></div>
       <div class="pane-body" id="bucket-list" style="flex:0 0 auto"></div>
 
       <div class="pane-head">
@@ -63,6 +63,7 @@
         <button class="tab" data-tab="headers">Headers</button>
         <button class="tab" data-tab="query">Query</button>
         <button class="tab" data-tab="curl">cURL</button>
+        <button class="tab" data-tab="diff">Diff</button>
         <button class="tab" data-tab="replay">Replay</button>
       </div>
       <div class="detail-body" id="detail-body"></div>

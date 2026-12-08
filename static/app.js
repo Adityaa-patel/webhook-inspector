@@ -247,6 +247,7 @@ function renderDetail(force = false) {
   else if (state.tab === "headers") body.innerHTML = renderHeadersTab(ev);
   else if (state.tab === "query") body.innerHTML = renderQueryTab(ev);
   else if (state.tab === "curl") body.innerHTML = renderCurlTab(ev);
+  else if (state.tab === "diff") body.innerHTML = renderDiffTab(ev);
   else if (state.tab === "replay") body.innerHTML = renderReplayTab(ev);
 }
 
@@ -350,8 +351,100 @@ function renderCurlTab(ev) {
     <pre class="code raw">${esc(toFetch(ev))}</pre>`;
 }
 
-function defaultDraft(ev) {
-  return {
+function findComparison(ev) {
+  const index = state.events.findIndex((item) => item.id === ev.id);
+  if (index === -1) return null;
+  const older = state.events.slice(index + 1);
+  const same = older.find(
+    (item) => item.bucket === ev.bucket && item.method === ev.method && item.path === ev.path
+  );
+  if (same) return { event: same, exact: true };
+  const nearest = older[0];
+  return nearest ? { event: nearest, exact: false } : null;
+}
+
+function lineDiff(before, after) {
+  const a = before.split("\n");
+  const b = after.split("\n");
+  if (a.length > 400 || b.length > 400) return null;
+
+  const table = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1));
+  for (let i = a.length - 1; i >= 0; i -= 1) {
+    for (let j = b.length - 1; j >= 0; j -= 1) {
+      table[i][j] = a[i] === b[j]
+        ? table[i + 1][j + 1] + 1
+        : Math.max(table[i + 1][j], table[i][j + 1]);
+    }
+  }
+
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      ops.push({ type: "same", text: a[i] });
+      i += 1;
+      j += 1;
+    } else if (table[i + 1][j] >= table[i][j + 1]) {
+      ops.push({ type: "del", text: a[i] });
+      i += 1;
+    } else {
+      ops.push({ type: "add", text: b[j] });
+      j += 1;
+    }
+  }
+  while (i < a.length) ops.push({ type: "del", text: a[i++] });
+  while (j < b.length) ops.push({ type: "add", text: b[j++] });
+  return ops;
+}
+
+function headerDiffRows(before, after) {
+  const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+  return keys.map((key) => {
+    const oldValue = before[key];
+    const newValue = after[key];
+    let state = "same";
+    if (oldValue === undefined) state = "add";
+    else if (newValue === undefined) state = "del";
+    else if (oldValue !== newValue) state = "changed";
+    return `
+      <div class="diff-row ${state}">
+        <span class="key">${esc(key)}</span>
+        <span class="value">${oldValue === undefined ? "" : esc(oldValue)}</span>
+        <span class="value">${newValue === undefined ? "" : esc(newValue)}</span>
+      </div>`;
+  }).join("");
+}
+
+function renderDiffTab(ev) {
+  const comparison = findComparison(ev);
+  if (!comparison) {
+    return `${detailHeader(ev)}<div class="hint">Nothing older in the list to compare against.</div>`;
+  }
+  const other = comparison.event;
+
+  const bodyHint = ev.body.startsWith("base64:") || other.body.startsWith("base64:");
+  const ops = bodyHint ? null : lineDiff(other.body || "", ev.body || "");
+  const bodyHtml = bodyHint
+    ? `<div class="hint">Binary bodies are not diffed.</div>`
+    : ops === null
+      ? `<div class="hint">One of the bodies is over 400 lines; diff skipped.</div>`
+      : ops.length
+        ? `<pre class="code diff">${ops.map((op) => `<span class="${op.type}">${op.type === "add" ? "+" : op.type === "del" ? "-" : " "} ${esc(op.text) || " "}</span>`).join("\n")}</pre>`
+        : `<div class="hint">Bodies are identical.</div>`;
+
+  return `${detailHeader(ev)}
+    <div class="hint">
+      ${comparison.exact ? "Same method and path as" : "Nearest earlier request:"}
+      <code>${esc(other.id)}</code> · ${esc(other.method)} ${esc(other.path)} · ${timeAgo(other.created_at)}
+    </div>
+    <div class="subhead"><span>headers</span><span style="color:var(--muted)">old → new</span></div>
+    <div class="diff-kv">${headerDiffRows(other.headers, ev.headers)}</div>
+    <div class="subhead"><span>body</span><span style="color:var(--muted)">old → new</span></div>
+    ${bodyHtml}`;
+}
+
+function defaultDraft(ev) {  return {
     method: ev.method,
     url: `${absoluteUrl(ev)}${ev.query ? "?" + ev.query : ""}`,
     headers: JSON.stringify(
@@ -500,12 +593,19 @@ async function sendReplay() {
     });
     const out = $("#rp-out");
     if (out) {
+      const headerLines = Object.entries(result.headers)
+        .map(([key, value]) => `${key}: ${value}`)
+        .join("\n");
       out.innerHTML = `
         <div class="replay-status">
           <span class="status ${statusClass(result.status)}">${result.status}</span>
           <span>${result.duration_ms} ms</span>
           <span class="chip">${fmtBytes(result.body.length)}</span>
         </div>
+        <details class="replay-headers">
+          <summary>${Object.keys(result.headers).length} response headers</summary>
+          <pre class="code">${esc(headerLines)}</pre>
+        </details>
         <pre class="code">${esc(result.body || "(empty body)")}</pre>`;
     }
   } catch (err) {
@@ -679,6 +779,10 @@ async function clearEvents() {
   try {
     const params = state.bucket ? `?bucket=${encodeURIComponent(state.bucket)}` : "";
     const result = await api(`/api/events${params}`, { method: "DELETE" });
+    if (state.bucket) {
+      state.bucket = null;
+      saveUiState();
+    }
     state.selected = null;
     state.spark = [];
     state.seen.clear();
@@ -701,6 +805,12 @@ function connectSocket() {
     attempts = 1;
     conn.className = "conn online";
     conn.querySelector("span").textContent = "live";
+    if (socketOpenedBefore) {
+      // Catch up on anything captured while the socket was down.
+      loadEvents().catch(() => {});
+      loadStats();
+    }
+    socketOpenedBefore = true;
   };
   ws.onclose = () => {
     conn.className = "conn offline";
@@ -717,6 +827,7 @@ function connectSocket() {
 }
 
 let attempts = 1;
+let socketOpenedBefore = false;
 
 function bindEvents() {
   $("#bucket-list").addEventListener("click", (e) => {
@@ -832,6 +943,17 @@ function bindEvents() {
   $("#import-btn").addEventListener("click", () => $("#import-file").click());
   $("#import-file").addEventListener("change", importFile);
 
+  $("#copy-url-btn").addEventListener("click", async () => {
+    const bucket = state.bucket || "default";
+    const url = `${location.origin}/hook/${encodeURIComponent(bucket)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast(`Copied ${url}`);
+    } catch {
+      toast("Clipboard unavailable in this browser", true);
+    }
+  });
+
   window.addEventListener("resize", drawSpark);
   document.addEventListener("keydown", (e) => {
     const tag = (document.activeElement?.tagName || "").toLowerCase();
@@ -856,6 +978,13 @@ function bindEvents() {
       selectEvent(visible[next].id);
       const row = $(`.event[data-id="${visible[next].id}"]`);
       if (row) row.scrollIntoView({ block: "nearest" });
+    }
+    if (!typing && e.key === "c") {
+      const ev = currentEvent();
+      if (!ev) return;
+      navigator.clipboard.writeText(toCurl(ev))
+        .then(() => toast("cURL copied"))
+        .catch(() => toast("Clipboard unavailable", true));
     }
   });
 

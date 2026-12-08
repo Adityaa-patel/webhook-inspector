@@ -82,7 +82,8 @@ bucket, so `/payment*` covers `/hook/stripe/payment` and
 `Export` downloads the current bucket (or everything) as newline-delimited JSON.
 `Import` reads the same format back, which is handy for keeping a capture from a
 staging run or moving requests between machines. Imported events are tagged with
-the `import` source.
+the `import` source. Files are capped at 5 MB / 2,000 events, and non-object
+`headers` are ignored.
 
 ## Replay
 
@@ -93,13 +94,23 @@ the original and what you changed.
 The header shows requests per minute, average latency and 5xx count for the last
 minute, scoped to the selected bucket.
 
+## Diff
+
+The Diff tab compares the selected request against the newest earlier request
+with the same method and path (or the nearest earlier one if there is no exact
+match). Header changes are side by side, and the body is shown as a line diff.
+
 ## Keyboard
 
 | key | |
 | --- | --- |
 | `/` | focus search |
 | `j` / `k` | next / previous request |
+| `c` | copy the selected request as cURL |
 | Escape | leave the search box |
+
+`copy url` in the bucket panel copies `http://…/hook/<bucket>`, ready to paste
+into a webhook config.
 
 ## Simulate traffic
 
