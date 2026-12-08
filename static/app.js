@@ -424,14 +424,17 @@ function renderDiffTab(ev) {
   const other = comparison.event;
 
   const bodyHint = ev.body.startsWith("base64:") || other.body.startsWith("base64:");
-  const ops = bodyHint ? null : lineDiff(other.body || "", ev.body || "");
+  const identical = (ev.body || "") === (other.body || "");
+  const ops = bodyHint || identical ? null : lineDiff(other.body || "", ev.body || "");
   const bodyHtml = bodyHint
     ? `<div class="hint">Binary bodies are not diffed.</div>`
-    : ops === null
-      ? `<div class="hint">One of the bodies is over 400 lines; diff skipped.</div>`
-      : ops.length
-        ? `<pre class="code diff">${ops.map((op) => `<span class="${op.type}">${op.type === "add" ? "+" : op.type === "del" ? "-" : " "} ${esc(op.text) || " "}</span>`).join("\n")}</pre>`
-        : `<div class="hint">Bodies are identical.</div>`;
+    : identical
+      ? `<div class="hint">Bodies are identical.</div>`
+      : ops === null
+        ? `<div class="hint">One of the bodies is over 400 lines; diff skipped.</div>`
+        : ops.length
+          ? `<pre class="code diff">${ops.map((op) => `<span class="${op.type}">${op.type === "add" ? "+" : op.type === "del" ? "-" : " "} ${esc(op.text) || " "}</span>`).join("\n")}</pre>`
+          : `<div class="hint">Bodies are identical.</div>`;
 
   return `${detailHeader(ev)}
     <div class="hint">
