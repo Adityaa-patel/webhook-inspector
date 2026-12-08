@@ -87,7 +87,6 @@ def _pick_body() -> tuple[str, dict[str, str], str, int, float]:
         headers = {"content-type": "application/json"}
         status, latency = 418, random.uniform(2, 8)
 
-    method = "POST" if kind != "github" else "POST"
     return body, headers, path, status, latency
 
 

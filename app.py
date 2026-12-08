@@ -14,6 +14,7 @@ import fnmatch
 import json
 import os
 import random
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -32,12 +33,16 @@ import seed
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
+MAX_SEED_EVENTS = 200
+MAX_IMPORT_BYTES = 5_000_000
+MAX_IMPORT_EVENTS = 2_000
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init()
     if os.environ.get("WI_SEED_ON_START") == "1" and not db.list_events(limit=1):
-        count = int(os.environ.get("WI_SEED_COUNT", "20"))
+        count = max(1, min(MAX_SEED_EVENTS, int(os.environ.get("WI_SEED_COUNT", "20"))))
         seed.generate(count=count)
     yield
 
@@ -258,7 +263,8 @@ async def api_delete_event(event_id: str) -> dict[str, bool]:
 async def api_export(bucket: str | None = None) -> Response:
     events = db.list_events(bucket=bucket, limit=20000)
     payload = "\n".join(json.dumps(event) for event in events)
-    filename = f"webhook-inspector-{bucket or 'all'}.ndjson"
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", bucket or "all").strip("-") or "all"
+    filename = f"webhook-inspector-{slug}.ndjson"
     return Response(
         content=(payload + "\n") if payload else "",
         media_type="application/x-ndjson",
@@ -268,15 +274,24 @@ async def api_export(bucket: str | None = None) -> Response:
 
 @app.post("/api/import")
 async def api_import(request: Request) -> dict[str, int]:
-    raw = (await request.body()).decode("utf-8", "replace")
+    raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, f"capture file is larger than {MAX_IMPORT_BYTES // 1_000_000} MB")
+
+    raw = raw_bytes.decode("utf-8", "replace")
     created = 0
     skipped = 0
     for line in raw.splitlines():
+        if created >= MAX_IMPORT_EVENTS:
+            break
         line = line.strip()
         if not line:
             continue
         try:
             item = json.loads(line)
+            headers = item.get("headers")
+            if not isinstance(headers, dict):
+                headers = {}
             body = item.get("body") or ""
             if isinstance(body, str) and body.startswith("base64:"):
                 data = base64.b64decode(body[7:])
@@ -289,7 +304,7 @@ async def api_import(request: Request) -> dict[str, int]:
                 method=str(item.get("method") or "POST"),
                 path=str(item.get("path") or "/imported"),
                 query=str(item.get("query") or ""),
-                headers=item.get("headers") or {},
+                headers=headers,
                 body=data,
                 status=int(item.get("status") or 200),
                 duration_ms=float(item.get("duration_ms") or 0),
@@ -405,10 +420,11 @@ async def api_replay(payload: ReplayIn) -> dict[str, Any]:
 
 @app.post("/api/seed")
 async def api_seed(count: int = 12, bucket: str = "demo") -> dict[str, Any]:
+    count = max(1, min(MAX_SEED_EVENTS, count))
     events = seed.generate(count=count, bucket=bucket)
     for event in events:
         await broadcast(event)
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
     return {"created": len(events), "bucket": bucket}
 
 

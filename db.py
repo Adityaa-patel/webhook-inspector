@@ -65,11 +65,23 @@ RULES_EDITABLE = {
     "enabled",
 }
 
+MAX_LATENCY_MS = 60_000
+
+
+class Connection(sqlite3.Connection):
+    """Close the handle when a `with` block ends, not just commit."""
+
+    def __exit__(self, *exc_info):
+        try:
+            return super().__exit__(*exc_info)
+        finally:
+            self.close()
+
 
 def connect() -> sqlite3.Connection:
     # One short-lived connection per operation. SQLite is quick enough here and
     # it avoids shared-connection locking headaches under uvicorn.
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn = sqlite3.connect(DB_PATH, timeout=10, factory=Connection)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -253,7 +265,7 @@ def create_rule(rule: dict[str, Any]) -> dict[str, Any]:
         "status": int(rule.get("status") or 200),
         "headers": rule.get("headers") or "{}",
         "body": rule.get("body") or "",
-        "latency_ms": max(0, int(rule.get("latency_ms") or 0)),
+        "latency_ms": max(0, min(MAX_LATENCY_MS, int(rule.get("latency_ms") or 0))),
         "failure_rate": max(0, min(100, int(rule.get("failure_rate") or 0))),
         "enabled": 1 if rule.get("enabled", 1) else 0,
         "created_at": time.time(),
@@ -282,7 +294,7 @@ def update_rule(rule_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
     if "failure_rate" in fields:
         fields["failure_rate"] = max(0, min(100, int(fields["failure_rate"])))
     if "latency_ms" in fields:
-        fields["latency_ms"] = max(0, int(fields["latency_ms"]))
+        fields["latency_ms"] = max(0, min(MAX_LATENCY_MS, int(fields["latency_ms"])))
 
     assignments = ", ".join(f"{name} = :{name}" for name in fields)
     fields["id"] = rule_id
