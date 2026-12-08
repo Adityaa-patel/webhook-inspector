@@ -35,6 +35,9 @@ To use Docker instead:
 docker compose up --build
 ```
 
+Compose publishes on localhost only. There is no auth, so if you widen that
+binding, treat it like exposing a request proxy to whoever can reach it.
+
 The sqlite file lives at `./webhooks.db` (or `/data/webhooks.db` in Docker).
 
 ## Catching a request
