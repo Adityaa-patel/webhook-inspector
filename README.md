@@ -35,9 +35,6 @@ To use Docker instead:
 docker compose up --build
 ```
 
-Compose publishes on localhost only. There is no auth, so if you widen that
-binding, treat it like exposing a request proxy to whoever can reach it.
-
 The sqlite file lives at `./webhooks.db` (or `/data/webhooks.db` in Docker).
 
 ## Catching a request
@@ -118,14 +115,7 @@ into a webhook config.
 ## Simulate traffic
 
 The **Simulate traffic** button (or `POST /api/seed`) inserts realistic Stripe,
-GitHub and Twilio payloads with a few deliberate timeouts mixed in. Handy when
-the dashboard is empty and you want to see how it looks.
-
-For a populated first launch:
-
-```bash
-python run.py --seed
-```
+GitHub and Twilio payloads with a few deliberate timeouts mixed in.
 
 ## Layout
 
