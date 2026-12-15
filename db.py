@@ -130,12 +130,18 @@ def insert_event(
     try:
         text = body.decode("utf-8")
         b64 = 0
+        if text.startswith("base64:"):
+            # The prefix is our binary sentinel on the way out, so a literal
+            # text body starting with it must be encoded too, or it would be
+            # decoded into different bytes on export/replay.
+            text = base64.b64encode(body).decode("ascii")
+            b64 = 1
     except UnicodeDecodeError:
         text = base64.b64encode(body).decode("ascii")
         b64 = 1
 
     event = {
-        "id": uuid.uuid4().hex[:12],
+        "id": uuid.uuid4().hex,
         "bucket": bucket,
         "method": method.upper(),
         "path": path,
@@ -187,9 +193,13 @@ def list_events(
         elif status.isdigit():
             sql += " AND status = ?"
             args.append(int(status))
+        else:
+            # Unrecognised filter matches nothing, rather than everything.
+            sql += " AND 1 = 0"
     if q:
-        sql += " AND (body LIKE ? OR path LIKE ? OR headers LIKE ?)"
-        like = f"%{q}%"
+        sql += " AND (body LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR headers LIKE ? ESCAPE '\\')"
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         args.extend([like, like, like])
     sql += " ORDER BY created_at DESC LIMIT ?"
     args.append(max(1, min(limit, 20000)))
@@ -239,13 +249,14 @@ def _rule_out(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_rules(bucket: str | None = None) -> list[dict[str, Any]]:
+def list_rules(bucket: str | None = None, limit: int = 1000) -> list[dict[str, Any]]:
     sql = "SELECT * FROM rules"
     args: list[Any] = []
     if bucket:
         sql += " WHERE bucket = ?"
         args.append(bucket)
-    sql += " ORDER BY created_at ASC"
+    sql += " ORDER BY created_at ASC LIMIT ?"
+    args.append(max(1, min(limit, 5000)))
     with connect() as conn:
         return [_rule_out(r) for r in conn.execute(sql, args)]
 
@@ -258,7 +269,7 @@ def get_rule(rule_id: str) -> dict[str, Any] | None:
 
 def create_rule(rule: dict[str, Any]) -> dict[str, Any]:
     stored = {
-        "id": uuid.uuid4().hex[:12],
+        "id": uuid.uuid4().hex,
         "bucket": rule.get("bucket") or "default",
         "method": (rule.get("method") or "*").upper(),
         "path_pattern": rule.get("path_pattern") or "*",
@@ -287,6 +298,16 @@ def update_rule(rule_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
     fields = {k: v for k, v in patch.items() if k in RULES_EDITABLE}
     if not fields:
         return get_rule(rule_id)
+    # Normalise exactly like create_rule, or a PATCHed rule silently stops
+    # matching (lowercase method) or starts matching everything (empty path).
+    if "method" in fields:
+        fields["method"] = str(fields["method"] or "*").strip().upper()
+    if "bucket" in fields:
+        fields["bucket"] = str(fields["bucket"] or "default").strip() or "default"
+    if "path_pattern" in fields:
+        fields["path_pattern"] = str(fields["path_pattern"] or "*").strip() or "*"
+    if "status" in fields:
+        fields["status"] = max(100, min(599, int(fields["status"])))
     if isinstance(fields.get("headers"), dict):
         fields["headers"] = json.dumps(fields["headers"])
     if "enabled" in fields:
@@ -306,6 +327,19 @@ def update_rule(rule_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
 def delete_rule(rule_id: str) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
+
+
+def iter_events(bucket: str | None = None):
+    """Yield events newest-first without materialising the whole table."""
+    sql = "SELECT * FROM events"
+    args: list[Any] = []
+    if bucket:
+        sql += " WHERE bucket = ?"
+        args.append(bucket)
+    sql += " ORDER BY created_at DESC"
+    with connect() as conn:
+        for row in conn.execute(sql, args):
+            yield _event_out(row)
 
 
 def buckets() -> list[dict[str, Any]]:

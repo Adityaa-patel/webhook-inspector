@@ -91,10 +91,20 @@ def _pick_body() -> tuple[str, dict[str, str], str, int, float]:
 
 
 def generate(count: int = 12, bucket: str = "demo") -> list[dict[str, Any]]:
-    """Insert `count` events spread over the last hour."""
+    """Insert `count` events spread over the last hour, oldest first."""
     now = time.time()
+    # Cumulative gaps keep timestamps monotonic (an independent random
+    # offset per row used to reshuffle the list after a reload), scaled so
+    # the whole burst fits in the last hour however large count is.
+    offsets: list[float] = []
+    total = 0.0
+    for _ in range(count):
+        total += random.uniform(8, 55)
+        offsets.append(total)
+    scale = min(1.0, 3600.0 / total) if total > 0 else 1.0
+
     created: list[dict[str, Any]] = []
-    for i in range(count):
+    for index, offset in enumerate(offsets):
         body, headers, path, status, latency = _pick_body()
         created.append(
             db.insert_event(
@@ -107,7 +117,7 @@ def generate(count: int = 12, bucket: str = "demo") -> list[dict[str, Any]]:
                 status=status,
                 duration_ms=latency,
                 source="simulated",
-                created_at=now - (count - i) * random.uniform(8, 55),
+                created_at=now - (offsets[-1] - offset) * scale,
             )
         )
     return created

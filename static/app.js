@@ -313,18 +313,27 @@ function renderQueryTab(ev) {
 }
 
 function absoluteUrl(ev) {
-  return ev.path.startsWith("http") ? ev.path : `${location.origin}${ev.path}`;
+  if (ev.path.startsWith("http")) return ev.path;
+  if (ev.source === "proxy") return `${location.origin}/proxy${ev.path}`;
+  // Simulated events already store the full /hook/<bucket>/... path.
+  if (ev.source === "simulated") return `${location.origin}${ev.path}`;
+  return `${location.origin}/hook/${encodeURIComponent(ev.bucket)}${ev.path}`;
+}
+
+function shellQuote(text) {
+  return "'" + String(text).replace(/'/g, "'\\''") + "'";
 }
 
 function toCurl(ev) {
   const url = `${absoluteUrl(ev)}${ev.query ? "?" + ev.query : ""}`;
-  const parts = [`curl -X ${ev.method} '${url}'`];
+  const method = /^[A-Z]+$/.test(ev.method) ? ev.method : "GET";
+  const parts = [`curl -X ${method} ${shellQuote(url)}`];
   for (const [key, value] of Object.entries(ev.headers)) {
     if (DETAIL_HEADERS_SKIP.has(key.toLowerCase())) continue;
-    parts.push(`  -H '${key}: ${String(value).replace(/'/g, "'\\''")}'`);
+    parts.push(`  -H ${shellQuote(`${key}: ${value}`)}`);
   }
   if (ev.body && !ev.body.startsWith("base64:")) {
-    parts.push(`  --data-raw '${ev.body.replace(/'/g, "'\\''")}'`);
+    parts.push(`  --data-raw ${shellQuote(ev.body)}`);
   }
   return parts.join(" \\\n");
 }
@@ -533,6 +542,8 @@ function scheduleStats() {
 
 function onIncoming(ev) {
   if (state.bucket && ev.bucket !== state.bucket) return;
+  if (state.seen.has(ev.id)) return;
+  state.seen.add(ev.id);
 
   state.events.unshift(ev);
   if (state.events.length > MAX_EVENTS) state.events.length = MAX_EVENTS;

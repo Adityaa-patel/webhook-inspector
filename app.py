@@ -12,20 +12,24 @@ import asyncio
 import base64
 import fnmatch
 import json
+import math
 import os
 import random
 import re
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode, urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import db
 import seed
@@ -40,14 +44,23 @@ MAX_BODY_BYTES = 5_000_000
 SEND_TIMEOUT = 2.0
 
 
-async def read_body(request: Request) -> bytes:
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
-        raise HTTPException(413, "request body is too large")
-    raw = await request.body()
-    if len(raw) > MAX_BODY_BYTES:
-        raise HTTPException(413, "request body is too large")
-    return raw
+async def read_body(request: Request, limit: int | None = None) -> bytes:
+    """Stream the body in, aborting the moment the cap is exceeded.
+
+    Checking Content-Length first is not enough: chunked bodies have no
+    length, and reading the whole stream before checking would buffer
+    however much the sender feels like sending.
+    """
+    if limit is None:
+        limit = MAX_BODY_BYTES
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(413, "request body is too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @asynccontextmanager
@@ -61,10 +74,29 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="webhook-inspector", version="0.1.0", lifespan=lifespan)
 
+# Localhost names only by default: a Host header pointing anywhere else is
+# refused, which stops DNS-rebinding pages reaching a loopback instance.
+# Extend with WI_ALLOWED_HOSTS=host1,host2 when serving deliberately.
+_allowed_hosts = ["127.0.0.1", "localhost", "testserver"]
+_allowed_hosts += [h.strip() for h in os.environ.get("WI_ALLOWED_HOSTS", "").split(",") if h.strip()]
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
+
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):  # type: ignore[no-untyped-def]
-    response = await call_next(request)
+    # Browsers send Origin on cross-origin requests. The dashboard is
+    # same-origin, so an /api call whose Origin host differs from the Host
+    # is a foreign page driving the local API (import, seed, replay) —
+    # refuse it. Non-browser clients send no Origin and pass through.
+    origin = request.headers.get("origin")
+    if (
+        request.url.path.startswith("/api")
+        and origin
+        and urlparse(origin).netloc != request.headers.get("host", "")
+    ):
+        response = JSONResponse({"detail": "cross-origin API request refused"}, status_code=403)
+    else:
+        response = await call_next(request)
     response.headers.setdefault("x-content-type-options", "nosniff")
     response.headers.setdefault("x-frame-options", "DENY")
     response.headers.setdefault("referrer-policy", "no-referrer")
@@ -94,10 +126,20 @@ async def broadcast(event: dict[str, Any]) -> None:
     for ws, result in zip(sockets, results):
         if isinstance(result, Exception):
             clients.discard(ws)
+            # Close it: the dashboard reconnects on close and resyncs,
+            # whereas a forgotten socket looks "live" forever.
+            try:
+                await ws.close()
+            except Exception:
+                pass
 
 
 @app.websocket("/ws")
 async def websocket(ws: WebSocket) -> None:
+    origin = ws.headers.get("origin")
+    if origin and urlparse(origin).netloc != ws.headers.get("host", ""):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     clients.add(ws)
     try:
@@ -115,6 +157,63 @@ async def websocket(ws: WebSocket) -> None:
 # ---------------------------------------------------------------------------
 # mock rules
 # ---------------------------------------------------------------------------
+
+HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _safe_header_value(value: str) -> bool:
+    if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in value):
+        return False
+    try:
+        value.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def validated_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Rule/replay response headers must be sendable as-is.
+
+    Anything else either breaks the response for every matching capture
+    (non-latin-1 values, CR/LF in values) or is junk. Reject at input time.
+    """
+    if len(headers) > 64:
+        raise ValueError("too many headers (max 64)")
+    total = 0
+    for name, value in headers.items():
+        if not HEADER_TOKEN_RE.match(name or ""):
+            raise ValueError(f"invalid header name: {name!r}")
+        if not isinstance(value, str) or not _safe_header_value(value):
+            raise ValueError(f"invalid value for header {name!r}")
+        total += len(name) + len(value)
+        if total > 16_384:
+            raise ValueError("headers are too large")
+    return headers
+
+
+def _norm_bucket(value: Any) -> str:
+    text = str(value).strip()
+    if not text:
+        raise ValueError("bucket must not be empty")
+    if len(text) > 128:
+        raise ValueError("bucket is too long")
+    return text
+
+
+def _norm_method(value: Any) -> str:
+    text = str(value).strip().upper()
+    if text != "*" and not HEADER_TOKEN_RE.match(text):
+        raise ValueError("invalid method")
+    return text
+
+
+def _norm_path_pattern(value: Any) -> str:
+    text = str(value).strip()
+    if not text:
+        raise ValueError("path_pattern must not be empty")
+    if len(text) > 2048:
+        raise ValueError("path_pattern is too long")
+    return text
 
 
 def match_rule(bucket: str, method: str, path: str) -> dict[str, Any] | None:
@@ -140,6 +239,8 @@ def render_mock(rule: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
         k.lower(): v
         for k, v in (rule["headers"] or {}).items()
         if k.lower() not in {"content-length", "transfer-encoding", "connection"}
+        and HEADER_TOKEN_RE.match(k or "")
+        and _safe_header_value(str(v))
     }
     headers.setdefault("content-type", "application/json")
     headers["x-mock-rule"] = rule["id"]
@@ -194,11 +295,20 @@ async def hook(bucket: str, request: Request, path: str = "") -> Response:
     return await capture(bucket, path, request, "capture")
 
 
+def _require_http_url(url: str, label: str = "url") -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(400, f"{label} must be an http(s) URL")
+    if parsed.username or parsed.password:
+        raise HTTPException(400, f"{label} must not contain credentials")
+
+
 @app.api_route("/proxy/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
 async def proxy(path: str, request: Request) -> Response:
     target = request.query_params.get("target") or request.headers.get("x-target-url")
     if not target:
         raise HTTPException(400, "pass ?target=https://api.example.com/... or an X-Target-Url header")
+    _require_http_url(target, "target")
 
     # Everything except the target selector is forwarded upstream.
     forwarded_params = [(k, v) for k, v in request.query_params.multi_items() if k != "target"]
@@ -207,15 +317,28 @@ async def proxy(path: str, request: Request) -> Response:
 
     started = time.perf_counter()
     raw = await read_body(request)
+    upstream_status = 502
+    upstream_headers: httpx.Headers | dict[str, str] = {}
+    upstream_body = b""
     try:
         async with httpx.AsyncClient(follow_redirects=False, timeout=20) as client:
-            upstream = await client.request(
+            async with client.stream(
                 request.method,
                 target,
                 content=raw,
                 headers=forward_headers,
                 params=forwarded_params or None,
-            )
+            ) as upstream:
+                upstream_status = upstream.status_code
+                upstream_headers = upstream.headers
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in upstream.aiter_bytes():
+                    if total < MAX_BODY_BYTES:
+                        piece = chunk[: MAX_BODY_BYTES - total]
+                        chunks.append(piece)
+                        total += len(piece)
+                upstream_body = b"".join(chunks)
     except httpx.HTTPError as exc:
         duration = (time.perf_counter() - started) * 1000
         event = db.insert_event(
@@ -240,7 +363,7 @@ async def proxy(path: str, request: Request) -> Response:
         query=request.url.query or "",
         headers={k.lower(): v for k, v in request.headers.items()},
         body=raw,
-        status=upstream.status_code,
+        status=upstream_status,
         duration_ms=duration,
         source="proxy",
     )
@@ -248,10 +371,10 @@ async def proxy(path: str, request: Request) -> Response:
 
     passthrough = {
         k: v
-        for k, v in upstream.headers.items()
+        for k, v in upstream_headers.items()
         if k.lower() not in {"content-length", "content-encoding", "transfer-encoding", "connection"}
     }
-    return Response(content=upstream.content, status_code=upstream.status_code, headers=passthrough)
+    return Response(content=upstream_body, status_code=upstream_status, headers=passthrough)
 
 
 # ---------------------------------------------------------------------------
@@ -292,60 +415,95 @@ async def api_delete_event(event_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+def _export_lines(bucket: str | None):
+    for event in db.iter_events(bucket):
+        yield json.dumps(event) + "\n"
+
+
 @app.get("/api/export")
 async def api_export(bucket: str | None = None) -> Response:
-    events = db.list_events(bucket=bucket, limit=20000)
-    payload = "\n".join(json.dumps(event) for event in events)
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", bucket or "all").strip("-") or "all"
     filename = f"webhook-inspector-{slug}.ndjson"
-    return Response(
-        content=(payload + "\n") if payload else "",
+    return StreamingResponse(
+        _export_lines(bucket),
         media_type="application/x-ndjson",
         headers={"content-disposition": f'attachment; filename="{filename}"'},
     )
 
 
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _import_headers(raw_headers: Any) -> dict[str, str]:
+    if not isinstance(raw_headers, dict):
+        return {}
+    headers: dict[str, str] = {}
+    for name, value in list(raw_headers.items())[:64]:
+        if not isinstance(name, str) or not HEADER_TOKEN_RE.match(name):
+            continue
+        if isinstance(value, str):
+            text = value
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            text = str(value)
+        else:
+            continue
+        if _safe_header_value(text) and len(text) <= 8192:
+            headers[name] = text
+    return headers
+
+
 @app.post("/api/import")
 async def api_import(request: Request) -> dict[str, int]:
-    raw_bytes = await request.body()
-    if len(raw_bytes) > MAX_IMPORT_BYTES:
-        raise HTTPException(413, f"capture file is larger than {MAX_IMPORT_BYTES // 1_000_000} MB")
+    raw_bytes = await read_body(request, limit=MAX_IMPORT_BYTES)
 
     raw = raw_bytes.decode("utf-8", "replace")
     created = 0
     skipped = 0
     for line in raw.splitlines():
-        if created >= MAX_IMPORT_EVENTS:
-            break
         line = line.strip()
         if not line:
             continue
+        if created >= MAX_IMPORT_EVENTS:
+            skipped += 1
+            continue
         try:
-            item = json.loads(line)
-            headers = item.get("headers")
-            if not isinstance(headers, dict):
-                headers = {}
+            item = json.loads(line, parse_constant=_reject_constant)
+            if not isinstance(item, dict):
+                raise ValueError("line is not an object")
+
+            status = item.get("status") or 200
+            if isinstance(status, bool) or not isinstance(status, int) or not (100 <= status <= 599):
+                raise ValueError("status out of range")
+            duration = float(item.get("duration_ms") or 0)
+            if not math.isfinite(duration) or not (0 <= duration <= 3_600_000):
+                raise ValueError("duration_ms out of range")
+
             body = item.get("body") or ""
             if isinstance(body, str) and body.startswith("base64:"):
-                data = base64.b64decode(body[7:])
+                data = base64.b64decode(body[7:], validate=True)
             elif isinstance(body, str):
                 data = body.encode()
             else:
                 data = json.dumps(body).encode()
+            if len(data) > MAX_BODY_BYTES:
+                raise ValueError("body too large")
+
             event = db.insert_event(
-                bucket=str(item.get("bucket") or "imported"),
-                method=str(item.get("method") or "POST"),
-                path=str(item.get("path") or "/imported"),
-                query=str(item.get("query") or ""),
-                headers=headers,
+                bucket=_norm_bucket(item.get("bucket") or "imported"),
+                method=_norm_method(item.get("method") or "POST"),
+                path=str(item.get("path") or "/imported")[:2048],
+                query=str(item.get("query") or "")[:8192],
+                headers=_import_headers(item.get("headers")),
                 body=data,
-                status=int(item.get("status") or 200),
-                duration_ms=float(item.get("duration_ms") or 0),
+                status=status,
+                duration_ms=duration,
                 source="import",
             )
             await broadcast(event)
             created += 1
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+            # One poison line must not abort the import or half-commit it.
             skipped += 1
     return {"created": created, "skipped": skipped}
 
@@ -366,10 +524,33 @@ class RuleIn(BaseModel):
     latency_ms: int = Field(default=0, ge=0, le=60_000)
     failure_rate: int = Field(default=0, ge=0, le=100)
 
+    @field_validator("bucket")
+    @classmethod
+    def _check_bucket(cls, value: str) -> str:
+        return _norm_bucket(value)
+
+    @field_validator("method")
+    @classmethod
+    def _check_method(cls, value: str) -> str:
+        return _norm_method(value)
+
+    @field_validator("path_pattern")
+    @classmethod
+    def _check_path_pattern(cls, value: str) -> str:
+        return _norm_path_pattern(value)
+
+    @field_validator("headers")
+    @classmethod
+    def _check_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        return validated_headers(value)
+
 
 @app.get("/api/rules")
-async def api_rules(bucket: str | None = None) -> dict[str, Any]:
-    return {"rules": db.list_rules(bucket)}
+async def api_rules(
+    bucket: str | None = None,
+    limit: int = Query(default=1000, ge=1, le=1000),
+) -> dict[str, Any]:
+    return {"rules": db.list_rules(bucket, limit=limit)}
 
 
 @app.post("/api/rules")
@@ -390,6 +571,26 @@ class RulePatch(BaseModel):
     latency_ms: int | None = Field(default=None, ge=0, le=60_000)
     failure_rate: int | None = Field(default=None, ge=0, le=100)
     enabled: bool | None = None
+
+    @field_validator("bucket")
+    @classmethod
+    def _check_bucket(cls, value: str | None) -> str | None:
+        return None if value is None else _norm_bucket(value)
+
+    @field_validator("method")
+    @classmethod
+    def _check_method(cls, value: str | None) -> str | None:
+        return None if value is None else _norm_method(value)
+
+    @field_validator("path_pattern")
+    @classmethod
+    def _check_path_pattern(cls, value: str | None) -> str | None:
+        return None if value is None else _norm_path_pattern(value)
+
+    @field_validator("headers")
+    @classmethod
+    def _check_headers(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        return None if value is None else validated_headers(value)
 
 
 @app.patch("/api/rules/{rule_id}")
@@ -413,19 +614,38 @@ class ReplayIn(BaseModel):
     query: dict[str, str] = Field(default_factory=dict)
     body: str = Field(default="", max_length=5_000_000)
 
+    @field_validator("headers")
+    @classmethod
+    def _check_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        return validated_headers(value)
+
 
 @app.post("/api/replay")
 async def api_replay(payload: ReplayIn) -> dict[str, Any]:
+    _require_http_url(payload.url)
     started = time.perf_counter()
+    status = 502
+    response_headers: dict[str, str] = {}
+    response_body = b""
     try:
         async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.request(
+            async with client.stream(
                 payload.method.upper(),
                 payload.url,
                 headers=payload.headers,
                 params=payload.query or None,
                 content=payload.body.encode() if payload.body else None,
-            )
+            ) as r:
+                status = r.status_code
+                response_headers = dict(r.headers)
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in r.aiter_bytes():
+                    if total < MAX_BODY_BYTES:
+                        piece = chunk[: MAX_BODY_BYTES - total]
+                        chunks.append(piece)
+                        total += len(piece)
+                response_body = b"".join(chunks)
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"request failed: {exc}") from exc
 
@@ -434,19 +654,19 @@ async def api_replay(payload: ReplayIn) -> dict[str, Any]:
         bucket="replay",
         method=payload.method,
         path=payload.url,
-        query=json.dumps(payload.query),
+        query=urlencode(payload.query),
         headers={k.lower(): v for k, v in payload.headers.items()},
         body=payload.body.encode(),
-        status=r.status_code,
+        status=status,
         duration_ms=duration,
         source="replay",
     )
     await broadcast(event)
     return {
-        "status": r.status_code,
+        "status": status,
         "duration_ms": round(duration, 2),
-        "headers": dict(r.headers),
-        "body": r.text[:100_000],
+        "headers": response_headers,
+        "body": response_body.decode("utf-8", "replace")[:100_000],
         "event": event,
     }
 
